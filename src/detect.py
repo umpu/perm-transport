@@ -316,10 +316,29 @@ def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
         ]
         # прогнозы/прибытия, известные К МОМЕНТУ слота и принадлежащие ему
         at_slot = [p for p in owned if s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + tol]
-        # что система говорила про слот к его наступлению (даже если «уехало»)
         asof = max(at_slot, key=lambda p: p["at"]) if at_slot else None
+        # Борт, обещавший слот, но к его наступлению переключившийся на другой
+        # слот расписания → прогноз «уехал», рейс пропущен (фантом).
+        promised_by = {p.get("kodPe") for p in owned if p.get("kodPe") is not None}
+        slipped = None
+        for kod in promised_by:
+            same = [p for p in all_points if p.get("kodPe") == kod and p["at"] <= s_abs + tol]
+            if not same:
+                continue
+            latest = max(same, key=lambda p: p["at"])
+            if (
+                abs(latest["abs"] - s_abs) > tol
+                and _owner_slot(latest["abs"], slot_mins, window) != slot["min"]
+            ):
+                slipped = latest
         # ближайший к слоту по времени прибытия прогноз (может быть early/late)
         best = min(at_slot, key=lambda p: abs(p["abs"] - s_abs)) if at_slot else None
+        slot = dict(slot)
+        if slipped is not None:
+            slot["_slipped"] = {
+                "hhmm": slipped.get("hhmm") or _hhmm(slipped["abs"]),
+                "abs": slipped["abs"],
+            }
         matches.append(
             _SlotMatch(
                 slot,
@@ -337,8 +356,25 @@ def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
     return matches
 
 
-def _confirmed(match, tol=TOL):
-    return match.best is not None and abs(match.best["abs"] - match.slot["min"]) <= tol
+def _confirmed(match, tol=TOL, slot_mins=None):
+    """Слот закрыт, если последний известный прогноз попал в допуск.
+
+    Прогноз, «уехавший» на другой слот расписания, слот не закрывает —
+    это и есть пропуск рейса (фантомный автобус).
+    """
+    if match.slot.get("_slipped"):
+        return False
+    point = getattr(match, "asof", None) or match.best
+    if point is None:
+        return False
+    if abs(point["abs"] - match.slot["min"]) <= tol:
+        return True
+    mins = slot_mins or [match.slot["min"]]
+    return _owner_slot(point["abs"], mins, SEARCH_WINDOW_MIN) == match.slot["min"]
+
+
+def _slot_mins_of(day):
+    return [s["min"] for s in _slots_of(day["snaps"])]
 
 
 def _confirmed_by_others(match, kod, tol=TOL):
@@ -439,7 +475,7 @@ def _nearest_text(match):
     return f"{label}, {delta:+.0f} мин"
 
 
-def _slot_diagnosis(match):
+def _slot_diagnosis(match, slot_mins=None):
     """Состояние слота: подтверждено / уехало / нет данных.
 
     Возвращает (status, point, delta, slipped_to, promise):
@@ -454,6 +490,10 @@ def _slot_diagnosis(match):
     """
     point = match.asof
     promise = None
+    slot_mins = slot_mins or [match.slot["min"]]
+    if match.slot.get("_slipped"):
+        slipped = match.slot["_slipped"]
+        return "missing", point, None, slipped["hhmm"], promise
     if match.owned:
         last = max(match.owned, key=lambda p: p["at"])
         promise = (last.get("hhmm") or _hhmm(last["abs"]), round(match.slot["min"] - last["at"], 1))
@@ -462,6 +502,9 @@ def _slot_diagnosis(match):
     delta = point["abs"] - match.slot["min"]
     if abs(delta) <= TOL:
         status = "ok"
+    elif _owner_slot(point["abs"], slot_mins, SEARCH_WINDOW_MIN) != match.slot["min"]:
+        # прогноз ушёл обслуживать ДРУГОЙ слот — этот рейс пропущен
+        return "missing", point, delta, point.get("hhmm") or _hhmm(point["abs"]), promise
     elif delta > 0:
         status = "late"
     else:
@@ -653,10 +696,11 @@ def gap_events(snaps):
         if not matches:
             continue
         first, last = day["times"][0], day["times"][-1]
+        slot_mins = _slot_mins_of(day)
         for match in matches:
-            if not match.observable or _confirmed(match):
+            if not match.observable or _confirmed(match, slot_mins=slot_mins):
                 continue
-            status, point, delta, slipped_to, promise = _slot_diagnosis(match)
+            status, point, delta, slipped_to, promise = _slot_diagnosis(match, slot_mins)
             near = point or match.nearest
             if slipped_to:
                 reason = (
