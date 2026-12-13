@@ -113,6 +113,28 @@ class GhostSuspectTest(unittest.TestCase):
             snaps.append(_snap(minutes, [_vehicle(7777, "05", along, "18:32")]))
         self.assertEqual(detect.ghost_suspects(snaps), [])
 
+    def test_slipped_forecast_does_not_confirm_slot(self):
+        """Слот 18:30 «обещан», но к его наступлению прогноз уехал к 19:00."""
+        slots = [
+            {"min": 18 * 60 + 30, "hhmm": "18:30", "ngr": "05"},
+            {"min": 19 * 60, "hhmm": "19:00", "ngr": "14"},
+        ]
+        snaps = []
+        for minutes in range(18 * 60, 18 * 60 + 50, 2):
+            # до 18:30 борт обещает 18:30, потом прогноз уезжает на 19:00
+            eta = "18:30" if minutes <= 18 * 60 + 20 else "19:00"
+            snaps.append(
+                _snap(
+                    minutes,
+                    [_vehicle(4242, "05", 1000.0 + (minutes - 18 * 60) * 60, eta)],
+                    slots=slots,
+                )
+            )
+        gaps = [g["slot_hhmm"] for g in detect.gap_events(snaps)]
+        self.assertIn("18:30", gaps)
+        live = {row["static_hhmm"]: row for row in detect.slot_vs_live(snaps)}
+        self.assertEqual(live["18:30"]["status"], "missing")
+
 
 class GapEventsTest(unittest.TestCase):
     def test_missing_slot_reported(self):
@@ -254,6 +276,28 @@ class RobustnessTest(unittest.TestCase):
         gaps = detect.gap_events(snaps)
         self.assertIsInstance(gaps, list)  # главное — не упасть и не путать сутки
         self.assertTrue(detect.slot_vs_live(snaps))
+
+    def test_slots_with_min_over_1440(self):
+        """Слоты после полуночи приходят как min>1440 — не должно падать."""
+        slots = [
+            {"min": 23 * 60 + 30, "hhmm": "23:30", "ngr": "01"},
+            {"min": 24 * 60 + 30, "hhmm": "00:30", "ngr": "02"},
+        ]
+        snaps = []
+        for minutes in (23 * 60 + 20, 23 * 60 + 29, 23 * 60 + 35, 23 * 60 + 50,
+                        24 * 60 + 10, 24 * 60 + 40):
+            snaps.append(
+                {
+                    "ts": f"01.01.2026T{_clock(minutes % 1440)}:00+00:00",
+                    "date": "01.01.2026",
+                    "slots": slots,
+                    "arrivals": [],
+                    "vehicles": [],
+                }
+            )
+        rows = detect.slot_vs_live(snaps)
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == "missing" for r in rows))
 
     def test_report_renders(self):
         text = detect.report(ghost_case_snaps(), detect.source_trust("/nonexistent/x.jsonl"))
