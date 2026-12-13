@@ -338,18 +338,23 @@ def get_slot_rows(day, phantoms_builtin):
 
     # База — всё расписание дня; вердикты detect накладываем поверх.
     builtin, _ = builtin_slot_rows(day)
-    rows = {minute: dict(row, status="no_data") for minute, row in builtin.items()}
+    rows = {
+        minute: dict(row, status="no_data", confirmed=0, live_hhmm=None)
+        for minute, row in builtin.items()
+    }
     gaps_by_slot = {
         e.get("slot"): e
         for e in (_call("gap_events", day) or [])
         if isinstance(e, dict)
     }
+    overlaid = set()
     for item in live:
         if not isinstance(item, dict):
             continue
         minute = item.get("slot")
         if minute is None:
             continue
+        minute = int(round(float(minute)))
         status = item.get("status")
         row = rows.get(minute, {
             "slot_hhmm": item.get("static_hhmm") or fmt_min(minute).lstrip("+"),
@@ -369,10 +374,18 @@ def get_slot_rows(day, phantoms_builtin):
         row["max"] = item.get("delta_min")
         row["live_hhmm"] = item.get("live_hhmm")
         row["source"] = item.get("source")
+        overlaid.add(minute)
         gap = gaps_by_slot.get(minute)
         if gap and gap.get("ngr"):
             row["ngr"] = gap["ngr"]
         rows[minute] = row
+    # Слоты, о которых detect молчит, берут вердикт встроенной эвристики.
+    for minute, row in rows.items():
+        if minute in overlaid:
+            continue
+        row["status"] = builtin[minute]["status"]
+        row["confirmed"] = builtin[minute]["confirmed"]
+        row["mean"] = builtin[minute]["mean"]
     return dict(sorted(rows.items())), True
 
 
@@ -553,7 +566,7 @@ def render(snaps, bad_lines, data_path, date_filter=None):
         add("| %d | %s | %s | %s |" % (rank, item.get("channel", "—"), "n/a" if score is None else round(score), note))
     add("")
     if not src_external:
-        add("Оценка: 70%% доступность источника + 30%% качество наполнения (встроенная эвристика).")
+        add("Оценка: 70% доступность источника + 30% качество наполнения (встроенная эвристика).")
         add("")
 
     add("## Фантомы")

@@ -1,40 +1,59 @@
-name: patrol
+name: Patrol
+
+# Каждые 5 минут снимаем срез и дописываем его в ветку `data`.
+# Накопительное состояние живёт в ветке `data`, отчёты — в `reports/latest.md`.
 
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: write
 
+# Параллельные срезы не нужны: они гоняют одни и те же срезы и дерутся за ветку.
+# Очередь (не cancel-in-progress) гарантирует, что ни один срез не потеряется.
 concurrency:
-  group: patrol
+  group: patrol-snapshots
   cancel-in-progress: false
 
 jobs:
-  snapshot:
+  patrol:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 10
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Срез
-        run: python src/patrol.py
-
-      - name: Закоммитить журнал
+      - name: Install dependencies
         run: |
-          git config user.name "patrol-bot"
-          git config user.email "actions@github.com"
-          git add data/snapshots.jsonl
-          if git diff --cached --quiet; then
-            echo "нет изменений"
-            exit 0
-          fi
-          git commit -m "data: срез $(date -u +%FT%TZ)"
-          git pull --rebase --autostash
-          git push
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore state from data branch
+        run: python3 scripts/state.py restore --paths data/snapshots.jsonl
+
+      - name: Collect one snapshot
+        env:
+          PYTHONPATH: src
+        run: python3 src/patrol.py
+
+      - name: Persist state to data branch
+        run: |
+          python3 scripts/state.py push \
+            --branch data \
+            --paths data/snapshots.jsonl \
+            --attempts 5 \
+            -m "chore(data): snapshot $(date -u +'%Y-%m-%dT%H:%M:%SZ') [skip ci]"

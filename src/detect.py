@@ -43,6 +43,7 @@ NEXT_SLOT_MAX_MIN = float(getattr(config, "GHOST_NEXT_SLOT_MAX_MIN", 90))
 ETA_LATE_MARGIN_MIN = float(getattr(config, "GHOST_ETA_LATE_MARGIN_MIN", 10))
 SEARCH_WINDOW_MIN = float(getattr(config, "SLOT_SEARCH_WINDOW_MIN", 20))
 NIGHT_WRAP_MINUTES = float(getattr(config, "NIGHT_WRAP_MINUTES", 240))
+CONFIRM_LOOKBACK_MIN = float(getattr(config, "CONFIRM_LOOKBACK_MIN", 20))
 
 DAY = 1440.0
 
