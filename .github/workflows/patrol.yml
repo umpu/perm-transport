@@ -43,6 +43,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore state from data branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/state.py restore --paths data/snapshots.jsonl data/compare3.jsonl
 
       - name: Collect one snapshot
@@ -56,6 +58,8 @@ jobs:
         run: python3 src/compare3.py || true
 
       - name: Persist state to data branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 scripts/state.py push \
             --branch data \

@@ -84,7 +84,8 @@ def two_gis(now, platform="2252482713485927", route="2252405404073993"):
             t = sch.get("precise_time")
             if not t:
                 continue
-            mins = int(t[:2]) * 60 + int(t[3:5])
+            _p = str(t).split(":")
+            mins = (int(_p[0]) if _p[0].isdigit() else 0) * 60 + (int(_p[1]) if len(_p) > 1 and _p[1].isdigit() else 0)
             if mins < now_min - 2 and mins > 180:
                 continue
             seen[t] = {"time": t, "min": mins, "forecast": sch.get("forecast", False)}
@@ -142,7 +143,11 @@ def snapshot():
         if v.get("ok") and v.get("next"):
             firsts[k] = v["next"][0]
     def to_min(t):
-        return int(t[:2]) * 60 + int(t[3:5])
+        t = str(t).strip()
+        parts = t.split(":")
+        hh = int(parts[0]) if parts and parts[0].isdigit() else 0
+        mm = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        return hh * 60 + mm
     if len(firsts) >= 2:
         vals = {k: to_min(t) for k, t in firsts.items()}
         row["first"] = firsts

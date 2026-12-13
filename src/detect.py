@@ -279,12 +279,15 @@ def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
 
         near = [p for p in all_points if abs(p["abs"] - s_abs) <= window]
         nearest = min(near, key=lambda p: abs(p["abs"] - s_abs)) if near else None
+        # прогнозы/прибытия, известные К МОМЕНТУ слота
         live = [
             p
-            for p in near
+            for p in all_points
             if s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + tol
         ]
-        best = max(live, key=lambda p: p["at"]) if live else None
+        # среди них — ближайший к слоту по времени прибытия:
+        # так слот 18:00 сопоставится с рейсом 17:50 (early), а не с 18:40
+        best = min(live, key=lambda p: abs(p["abs"] - s_abs)) if live else None
         matches.append(
             _SlotMatch(
                 slot,
