@@ -49,6 +49,8 @@ jobs:
       - name: Restore snapshots from data branch
         run: python3 scripts/state.py restore --paths data/snapshots.jsonl
 
+      # Новые слоты расписания появляются в каждом срезе, но журнал может быть
+      # пустым (первый час работы). Отчёт в этом случае пишет заглушку.
       - name: Build report
         env:
           PYTHONPATH: src

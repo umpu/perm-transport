@@ -43,17 +43,22 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore state from data branch
-        run: python3 scripts/state.py restore --paths data/snapshots.jsonl
+        run: python3 scripts/state.py restore --paths data/snapshots.jsonl data/compare3.jsonl
 
       - name: Collect one snapshot
         env:
           PYTHONPATH: src
         run: python3 src/patrol.py
 
+      - name: Compare 3 sources (Гортранс / Яндекс / 2ГИС)
+        env:
+          PYTHONPATH: src
+        run: python3 src/compare3.py || true
+
       - name: Persist state to data branch
         run: |
           python3 scripts/state.py push \
             --branch data \
-            --paths data/snapshots.jsonl \
+            --paths data/snapshots.jsonl data/compare3.jsonl \
             --attempts 5 \
             -m "chore(data): snapshot $(date -u +'%Y-%m-%dT%H:%M:%SZ') [skip ci]"

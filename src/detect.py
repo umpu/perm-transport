@@ -229,22 +229,32 @@ def _eta_points(day_snaps, times):
 
 
 class _SlotMatch:
-    """Ближайшее подтверждение слота и признак наблюдаемости."""
+    """Состояние слота: подтверждение, наблюдаемость, ближайшие точки.
+
+    best — самый поздний по времени наблюдения прогноз, сделанный «живьём»
+    к моменту слота (в окне [S - CONFIRM_LOOKBACK, S + TOL]). Именно он
+    решает, закрыт ли слот: прогноз, который был на слоте, а потом уехал
+    вперёд, слот НЕ закрывает.
+    nearest — ближайшая по времени прибытия точка в широком окне (для
+    отчётов), даже если она сделана не «живьём».
+    """
 
     __slots__ = (
         "slot",
         "observable",
         "best",
+        "nearest",
         "observations",
         "n_before",
         "n_after",
         "points",
     )
 
-    def __init__(self, slot, observable, best, observations, n_before, n_after, points):
+    def __init__(self, slot, observable, best, nearest, observations, n_before, n_after, points):
         self.slot = slot
         self.observable = observable
         self.best = best
+        self.nearest = nearest
         self.observations = observations
         self.n_before = n_before
         self.n_after = n_after
@@ -267,17 +277,24 @@ def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
         n_after = sum(1 for t in times if t >= s_abs + tol)
         observable = n_before > 0 and n_after > 0 and s_abs <= last + tol
 
-        near = [p for p in all_points if abs(p["abs"] - s_abs) <= max(tol, window)]
-        best = min(near, key=lambda p: abs(p["abs"] - s_abs)) if near else None
+        near = [p for p in all_points if abs(p["abs"] - s_abs) <= window]
+        nearest = min(near, key=lambda p: abs(p["abs"] - s_abs)) if near else None
+        live = [
+            p
+            for p in near
+            if s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + tol
+        ]
+        best = max(live, key=lambda p: p["at"]) if live else None
         matches.append(
             _SlotMatch(
                 slot,
                 observable,
                 best,
+                nearest,
                 len(near),
                 n_before,
                 n_after,
-                [p for p in near if abs(p["abs"] - s_abs) <= window],
+                near,
             )
         )
     return matches
@@ -285,6 +302,18 @@ def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
 
 def _confirmed(match, tol=TOL):
     return match.best is not None and abs(match.best["abs"] - match.slot["min"]) <= tol
+
+
+def _confirmed_by_others(match, kod, tol=TOL):
+    """Слот закрыт прибытием/прогнозом, сделанным не этим бортом."""
+    for p in match.points:
+        if p["kind"] == "vehicle_eta" and p.get("kodPe") == kod:
+            continue
+        if not (match.slot["min"] - CONFIRM_LOOKBACK_MIN <= p["at"] <= match.slot["min"] + tol):
+            continue
+        if abs(p["abs"] - match.slot["min"]) <= tol:
+            return True
+    return False
 
 
 def _vehicle_series(day):
@@ -380,29 +409,20 @@ def _fmt_eta_range(points):
     return f"{_hhmm(min(values))}…{_hhmm(max(values))}"
 
 
-def _next_confirmed(day, idx, nxt, exclude_kod):
-    """Следующий слот подтверждён кем-то, кроме подозреваемого борта."""
-    matches = _match_slots(day)
-    for m in matches[idx + 1:]:
-        if m.slot is not nxt:
-            continue
-        others = [
-            p
-            for p in m.points
-            if p.get("kodPe") != exclude_kod
-        ]
-        if not others:
-            return False
-        best = min(others, key=lambda p: abs(p["abs"] - m.slot["min"]))
-        return abs(best["abs"] - m.slot["min"]) <= TOL
-    return False
-
-
 # ---------------------------------------------------------------------------
 # 1. Фантомный автобус
 # ---------------------------------------------------------------------------
 def ghost_suspects(snaps, min_confidence=0.45):
-    """Слоты, «закрытые» только фантомом, ползущим к следующему слоту.
+    """Слоты, которые «обслуживает» только фантом, ползущий к другому слоту.
+
+    Логика на одного борта:
+      * слот S «заявлен» бортом, если он хоть раз давал eta ≈ S до момента S
+        (или номер выхода борта совпадает со слотом);
+      * S наблюдён и не закрыт другими прибытиями;
+      * после S борт даёт eta уже у более позднего слота N;
+      * при этом борт ползёт (< SLOW_SPEED_KMH) или его eta уезжает вперёд.
+    На один борт выдаём не более одного (самого позднего) фантомного слота,
+    иначе один «ползун» наследил бы во всех предыдущих слотах.
 
     Возвращает список dict:
         {slot, slot_hhmm, ghost_vehicle, ghost_ngr, ghost_gos,
@@ -414,105 +434,132 @@ def ghost_suspects(snaps, min_confidence=0.45):
         matches = _match_slots(day)
         if not matches:
             continue
-        series = _vehicle_series(day)
+        by_min = {m.slot["min"]: m for m in matches}
+        slots = sorted(by_min)
         last = day["times"][-1]
-        slots = [m.slot for m in matches]
+        series = _vehicle_series(day)
 
-        for idx, match in enumerate(matches):
-            slot = match.slot
-            if not match.observable or _confirmed(match):
+        for kod, all_points in series.items():
+            eta_pts = [p for p in all_points if p["eta"] is not None]
+            if len(eta_pts) < 2:
                 continue
-            if slot["min"] > last + TOL:  # слот ещё не наступил
-                continue
-            nxt = None
-            for cand in slots[idx + 1:]:
-                gap = _align(cand["min"], slot["min"]) - slot["min"]
-                if 0 < gap <= NEXT_SLOT_MAX_MIN:
-                    nxt = cand
-                    break
-            if nxt is None:
-                continue
+            ngr = _veh_field(eta_pts, "ngr")
+            gos = _veh_field(eta_pts, "gos")
+            terminal_eta = max(p["eta"] for p in eta_pts)
 
-            s_abs = slot["min"]
-            n_abs = _align(nxt["min"], s_abs)
-            window_lo = s_abs - 25
-            window_hi = n_abs + TOL + ETA_LATE_MARGIN_MIN
-
-            best_candidate = None
-            for kod, points in series.items():
-                win = [p for p in points if window_lo <= p["t"] <= window_hi]
-                if not win:
+            # слоты, которые борт «заявлял»: eta на слоте до его наступления
+            # либо совпадение номера выхода с расписанием
+            claimed = []
+            for s_min in slots:
+                s_abs = _align(s_min, eta_pts[0]["t"])
+                if s_abs > last:  # слот ещё не наступил
                     continue
-                eta_pts = [p for p in win if p["eta"] is not None]
-                near_next = [
-                    p
+                match = by_min[s_min]
+                if not match.observable or _confirmed_by_others(match, kod):
+                    continue
+                was_at = any(
+                    abs(p["eta"] - s_abs) <= TOL and p["t"] <= s_abs + TOL
                     for p in eta_pts
-                    if abs(p["eta"] - n_abs) <= TOL + ETA_LATE_MARGIN_MIN
-                    and p["eta"] > s_abs + TOL
-                ]
-                if not near_next:
-                    continue
+                )
+                ngr_match = bool(ngr) and str(ngr) == str(match.slot.get("ngr"))
+                if was_at or ngr_match:
+                    claimed.append((s_abs, match, was_at))
 
-                speed = _window_speed(win)
-                drift = _eta_drift(eta_pts)
-                slow = speed is not None and speed < SLOW_SPEED_KMH
-                drifted = drift >= ETA_DRIFT_MIN
-                if not (slow or drifted):
-                    continue
+            # Фантом — это слот, который борт обещал, но к которому так и не
+            # поехал: его итоговый eta уехал дальше этого слота. Берём самый
+            # ранний такой слот, иначе один «ползун» наследил бы во всех
+            # последующих.
+            slipped = [c for c in claimed if terminal_eta > c[0] + TOL]
+            if not slipped:
+                continue
+            s_abs, match, was_at = min(slipped, key=lambda c: c[0])
 
-                # был ли борт «растянут»: раньше его eta стоял на этом слоте
-                was_at_slot = any(abs(p["eta"] - s_abs) <= TOL for p in eta_pts)
-                name = _veh_field(win, "gos") or kod
-                evidence = [
-                    f"слот {slot['hhmm']} не закрыт прибытием "
-                    f"(ближайшее: {_nearest_text(match)})",
-                    f"борт {kod} ({name}) даёт eta {_fmt_eta_range(near_next)} "
-                    f"у слота {nxt['hhmm']}",
-                ]
-                if slow:
-                    evidence.append(
-                        f"скорость вдоль маршрута {speed:.1f} км/ч "
-                        f"< {SLOW_SPEED_KMH:g} км/ч"
-                    )
-                if drifted:
-                    evidence.append(
-                        f"eta ползёт вперёд на {drift:.0f} мин за окно наблюдения"
-                    )
-                if was_at_slot:
-                    evidence.append("тот же борт ранее показывал eta на этом слоте")
-                if _next_confirmed(day, idx, nxt, kod):
-                    evidence.append(f"следующий слот {nxt['hhmm']} подтверждён")
+            # более поздний слот N, к которому борт теперь едет
+            candidates = [
+                s
+                for s in slots
+                if s_abs + TOL < _align(s, s_abs) <= s_abs + NEXT_SLOT_MAX_MIN
+            ]
+            if not candidates:
+                continue
+            n_min = min(candidates, key=lambda s: abs(_align(s, s_abs) - terminal_eta))
+            n_abs = _align(n_min, s_abs)
+            near_next = [
+                p
+                for p in eta_pts
+                if abs(p["eta"] - n_abs) <= TOL + ETA_LATE_MARGIN_MIN
+                and p["eta"] > s_abs + TOL
+                and p["t"] >= s_abs - TOL
+            ]
+            if not near_next:
+                continue
 
-                confidence = 0.40
-                confidence += 0.10 * min(len(near_next), 2)
-                if slow:
-                    confidence += 0.25
-                if drifted:
-                    confidence += 0.18
-                if was_at_slot:
-                    confidence += 0.07
-                confidence = min(round(confidence, 2), 1.0)
-                if confidence < min_confidence:
-                    continue
+            window = [p for p in all_points if s_abs - 25 <= p["t"]]
+            speed = _window_speed(window)
+            drift = _eta_drift(eta_pts)
+            slow = speed is not None and speed < SLOW_SPEED_KMH
+            drifted = drift >= ETA_DRIFT_MIN
+            if not (slow or drifted):
+                continue
 
-                cand = {
-                    "slot": slot["min"],
+            slot = match.slot
+            next_slot = by_min[n_min].slot
+            name = gos or kod
+            evidence = [
+                f"слот {slot['hhmm']} не закрыт прибытием "
+                f"(ближайшее: {_nearest_text(match)})"
+            ]
+            if was_at:
+                evidence.append(
+                    f"борт {kod} ({name}) раньше показывал eta на {slot['hhmm']}"
+                )
+            elif ngr:
+                evidence.append(
+                    f"у слота {slot['hhmm']} по расписанию выход {slot.get('ngr')}, "
+                    f"а этот выход ({ngr}) встал на другой слот"
+                )
+            evidence.append(
+                f"сейчас борт даёт eta {_fmt_eta_range(near_next)} у слота {next_slot['hhmm']}"
+            )
+            if slow:
+                evidence.append(
+                    f"скорость вдоль маршрута {speed:.1f} км/ч < {SLOW_SPEED_KMH:g} км/ч"
+                )
+            if drifted:
+                evidence.append(
+                    f"eta ползёт вперёд на {drift:.0f} мин за окно наблюдения"
+                )
+
+            confidence = 0.40
+            confidence += 0.10 * min(len(near_next), 2)
+            if slow:
+                confidence += 0.25
+            if drifted:
+                confidence += 0.18
+            if was_at:
+                confidence += 0.07
+            if ngr and str(ngr) == str(slot.get("ngr")):
+                confidence += 0.05
+            confidence = min(round(confidence, 2), 1.0)
+            if confidence < min_confidence:
+                continue
+
+            out.append(
+                {
+                    "slot": s_abs,
                     "slot_hhmm": slot["hhmm"],
+                    "date": day["key"],
                     "ghost_vehicle": kod,
-                    "ghost_ngr": _veh_field(win, "ngr"),
-                    "ghost_gos": _veh_field(win, "gos"),
-                    "next_slot": nxt["min"],
-                    "next_slot_hhmm": nxt["hhmm"],
+                    "ghost_ngr": ngr,
+                    "ghost_gos": gos,
+                    "next_slot": n_abs,
+                    "next_slot_hhmm": next_slot["hhmm"],
                     "speed_kmh": None if speed is None else round(speed, 1),
                     "eta_drift_min": round(drift, 1),
                     "confidence": confidence,
                     "evidence": evidence,
                 }
-                if best_candidate is None or cand["confidence"] > best_candidate["confidence"]:
-                    best_candidate = cand
-
-            if best_candidate is not None:
-                out.append(best_candidate)
+            )
     out.sort(key=lambda e: (e["slot"], -e["confidence"]))
     return out
 
@@ -521,7 +568,13 @@ def ghost_suspects(snaps, min_confidence=0.45):
 # 2. Пропуски по расписанию
 # ---------------------------------------------------------------------------
 def gap_events(snaps):
-    """Слоты, для которых за окно наблюдения не было ни одного прибытия."""
+    """Слоты, для которых за окно наблюдения не было ни одного прибытия.
+
+    Слот считается пропущенным, если к его моменту не было живого прибытия
+    или прогноза в допуске ±SLOT_TOLERANCE_MIN. Прогноз, который был на
+    слоте, но потом уехал вперёд, слот НЕ закрывает — такой случай
+    дополнительно помечается slipped_from (откуда уехал прогноз).
+    """
     out = []
     for day in _day_groups(snaps):
         matches = _match_slots(day)
@@ -531,6 +584,14 @@ def gap_events(snaps):
         for match in matches:
             if not match.observable or _confirmed(match):
                 continue
+            slipped = [
+                p
+                for p in match.points
+                if match.slot["min"] - CONFIRM_LOOKBACK_MIN
+                <= p["at"]
+                <= match.slot["min"] + TOL
+                and p["abs"] > match.slot["min"] + TOL
+            ]
             out.append(
                 {
                     "slot": match.slot["min"],
@@ -542,13 +603,21 @@ def gap_events(snaps):
                     "n_snapshots": len(day["times"]),
                     "nearest_min": (
                         None
-                        if match.best is None
-                        else round(match.best["abs"] - match.slot["min"], 1)
+                        if match.nearest is None
+                        else round(match.nearest["abs"] - match.slot["min"], 1)
                     ),
                     "nearest_hhmm": (
                         None
-                        if match.best is None
-                        else (match.best.get("hhmm") or _hhmm(match.best["abs"]))
+                        if match.nearest is None
+                        else (match.nearest.get("hhmm") or _hhmm(match.nearest["abs"]))
+                    ),
+                    "slipped_from": (
+                        None
+                        if not slipped
+                        else (
+                            slipped[0].get("hhmm")
+                            or _hhmm(slipped[0]["abs"])
+                        )
                     ),
                     "reason": "нет arrivals и eta в допуске ±%g мин" % TOL,
                 }
