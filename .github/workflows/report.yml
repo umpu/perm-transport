@@ -1,0 +1,46 @@
+name: report
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # раз в час
+  workflow_dispatch:
+
+concurrency:
+  group: report-writer
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Build report
+        env:
+          PYTHONPATH: src
+        run: python3 src/report.py
+
+      - name: Commit report
+        run: |
+          git config user.name "patrol-bot"
+          git config user.email "patrol-bot@users.noreply.github.com"
+          git add reports/latest.md
+          if git diff --cached --quiet; then
+            echo "без изменений"
+          else
+            git pull --rebase --autostash origin main || true
+            git commit -m "report: update $(date -u +%FT%TZ) [skip ci]"
+            git push origin main || (git pull --rebase --autostash origin main && git push origin main)
+          fi

@@ -1,0 +1,862 @@
+"""Детектор аномалий по накопленным срезам data/snapshots.jsonl.
+
+Модуль работает только со списком срезов (list[dict]) — никаких сетевых
+вызовов. Все функции чистые: не читают файлов (кроме source_trust и
+__main__), не меняют входные данные и не падают на дырах в данных.
+
+Публичный API
+-------------
+ghost_suspects(snaps)      — «фантомные» автобусы: слот не закрыт, но борт
+                             медленно ползёт к следующему слоту.
+gap_events(snaps)          — слоты расписания, которые никто не обслужил.
+eta_jumps(snaps)           — скачки eta одного борта между соседними срезами.
+slot_vs_live(snaps)        — сверка расписания с фактическими прогнозами.
+source_trust(history_path) — рейтинг достоверности каналов за всё время.
+
+Общие понятия
+-------------
+* «минута» — минуты от полуночи по локальному времени Перми (UTC+5).
+  Поле ts в срезах содержит локальное время, но помечено +00:00, поэтому
+  берём настенное время как есть, без пересчёта зоны.
+* Слот S считается «закрытым», если есть прибытие (arrivals) или eta
+  борта в пределах SLOT_TOLERANCE_MIN минут от S.
+* Слот «наблюдаем» (observability), если мы видели срез до его наступления
+  и хотя бы один срез после него — иначе судить о пропуске нельзя.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import pathlib
+import re
+from collections import OrderedDict
+
+import config
+
+# --- параметры с безопасными значениями по умолчанию ----------------------
+TOL = float(getattr(config, "SLOT_TOLERANCE_MIN", 7))
+SLOW_SPEED_KMH = float(getattr(config, "SLOW_SPEED_KMH", 9.0))
+ETA_JUMP_MIN = float(getattr(config, "GHOST_ETA_JUMP_MIN", 8))
+MIN_SPEED_SPAN_MIN = float(getattr(config, "MIN_SPEED_SPAN_MIN", 5))
+ETA_DRIFT_MIN = float(getattr(config, "GHOST_ETA_DRIFT_MIN", 6))
+NEXT_SLOT_MAX_MIN = float(getattr(config, "GHOST_NEXT_SLOT_MAX_MIN", 90))
+ETA_LATE_MARGIN_MIN = float(getattr(config, "GHOST_ETA_LATE_MARGIN_MIN", 10))
+SEARCH_WINDOW_MIN = float(getattr(config, "SLOT_SEARCH_WINDOW_MIN", 20))
+NIGHT_WRAP_MINUTES = float(getattr(config, "NIGHT_WRAP_MINUTES", 240))
+
+DAY = 1440.0
+
+_HHMM = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+
+# ---------------------------------------------------------------------------
+# Разбор времени
+# ---------------------------------------------------------------------------
+def _to_minutes(value):
+    """'HH:MM[:SS]' | ISO-строка | число → минуты от полуночи, иначе None."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    m = _HHMM.search(text)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        sec = int(m.group(3)) if m.group(3) else 0
+        return h * 60 + mi + sec / 60.0
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.hour * 60 + parsed.minute + parsed.second / 60.0
+
+
+def _snap_minutes(snap):
+    """Локальное время среза в минутах (настенное, без сдвига зоны)."""
+    t = _to_minutes(snap.get("ts"))
+    if t is not None:
+        return t
+    t = _to_minutes(snap.get("time"))
+    if t is not None:
+        return t
+    for v in snap.get("vehicles") or []:
+        if not isinstance(v, dict):
+            continue
+        t = _to_minutes(v.get("gps_time"))
+        if t is not None:
+            return t
+    return None
+
+
+def _unwrap(times):
+    """Склеиваем таймлайн через полночь: 23:58 → 00:02 = 1438 → 1442."""
+    out, shift, prev = [], 0.0, None
+    for t in times:
+        if t is None:
+            out.append(None)
+            continue
+        value = t + shift
+        if prev is not None and value < prev - NIGHT_WRAP_MINUTES:
+            shift += DAY
+            value = t + shift
+        out.append(value)
+        prev = value
+    return out
+
+
+def _align(value, ref):
+    """Ставим минуты value на ближайшие сутки относительно ref."""
+    if value is None or ref is None:
+        return value
+    return value + DAY * round((ref - value) / DAY)
+
+
+def _hhmm(minutes):
+    minutes = int(round(minutes)) % int(DAY)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+# ---------------------------------------------------------------------------
+# Внутренние структуры
+# ---------------------------------------------------------------------------
+def _day_groups(snaps):
+    """Делим срезы по дате, сохраняя порядок; внутри даты — таймлайн."""
+    groups = OrderedDict()
+    for snap in snaps or []:
+        if not isinstance(snap, dict):
+            continue
+        key = snap.get("date")
+        if not key:
+            t = _snap_minutes(snap)
+            key = "unknown" if t is None else f"t{t // DAY:.0f}"
+        groups.setdefault(key, []).append(snap)
+
+    result = []
+    for key, day_snaps in groups.items():
+        day_snaps = [s for s in day_snaps if isinstance(s, dict)]
+        times = _unwrap([_snap_minutes(s) for s in day_snaps])
+        keep = [(s, t) for s, t in zip(day_snaps, times) if t is not None]
+        if not keep:
+            continue
+        result.append(
+            {"key": key, "snaps": [s for s, _ in keep], "times": [t for _, t in keep]}
+        )
+    return result
+
+
+def _slots_of(day_snaps):
+    """Уникальные слоты дня: {min, hhmm, ngr} по возрастанию."""
+    seen = OrderedDict()
+    for snap in day_snaps:
+        for slot in snap.get("slots") or []:
+            if not isinstance(slot, dict):
+                continue
+            minutes = slot.get("min")
+            if not isinstance(minutes, (int, float)) or isinstance(minutes, bool):
+                minutes = _to_minutes(slot.get("hhmm"))
+            if minutes is None:
+                continue
+            key = float(minutes)
+            if key not in seen:
+                seen[key] = {
+                    "min": float(minutes),
+                    "hhmm": slot.get("hhmm") or _hhmm(float(minutes)),
+                    "ngr": slot.get("ngr"),
+                }
+    return [seen[k] for k in sorted(seen)]
+
+
+def _arrival_points(day_snaps, times):
+    """Онлайн-прибытия: абсолютное время + исходная запись."""
+    points = []
+    for snap, t in zip(day_snaps, times):
+        for item in snap.get("arrivals") or []:
+            if not isinstance(item, dict):
+                continue
+            when = _to_minutes(item.get("arrivalTime"))
+            source = "arrivals"
+            if when is None and isinstance(item.get("arrivalMinutes"), (int, float)):
+                when = t + float(item["arrivalMinutes"])
+                source = "arrivals_offset"
+            if when is None:
+                continue
+            when = _align(when, t)
+            if not (t - 5 <= when <= t + 240):
+                continue
+            points.append(
+                {
+                    "abs": when,
+                    "at": t,
+                    "kind": "arrivals",
+                    "source": source,
+                    "hhmm": item.get("arrivalTime"),
+                    "raw": item,
+                }
+            )
+    return points
+
+
+def _eta_points(day_snaps, times):
+    """Прогнозы отдельных бортов до нашей остановки."""
+    points = []
+    for snap, t in zip(day_snaps, times):
+        for v in snap.get("vehicles") or []:
+            if not isinstance(v, dict):
+                continue
+            when = _to_minutes(v.get("eta"))
+            if when is None:
+                continue
+            when = _align(when, t)
+            if not (t - 10 <= when <= t + 240):
+                continue
+            points.append(
+                {
+                    "abs": when,
+                    "at": t,
+                    "kind": "vehicle_eta",
+                    "source": "vehicle_eta",
+                    "kodPe": v.get("kodPe"),
+                    "ngr": v.get("ngr"),
+                    "gos": v.get("gos"),
+                    "hhmm": v.get("eta"),
+                    "raw": v,
+                }
+            )
+    return points
+
+
+class _SlotMatch:
+    """Ближайшее подтверждение слота и признак наблюдаемости."""
+
+    __slots__ = (
+        "slot",
+        "observable",
+        "best",
+        "observations",
+        "n_before",
+        "n_after",
+        "points",
+    )
+
+    def __init__(self, slot, observable, best, observations, n_before, n_after, points):
+        self.slot = slot
+        self.observable = observable
+        self.best = best
+        self.observations = observations
+        self.n_before = n_before
+        self.n_after = n_after
+        self.points = points
+
+
+def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
+    """Для каждого слота дня — ближайшее прибытие и флаг наблюдаемости."""
+    slots = _slots_of(day["snaps"])
+    times = day["times"]
+    if not slots or not times:
+        return []
+    first, last = times[0], times[-1]
+    all_points = _arrival_points(day["snaps"], times) + _eta_points(day["snaps"], times)
+
+    matches = []
+    for slot in slots:
+        s_abs = _align(slot["min"], (first + last) / 2)
+        n_before = sum(1 for t in times if t <= s_abs + tol)
+        n_after = sum(1 for t in times if t >= s_abs + tol)
+        observable = n_before > 0 and n_after > 0 and s_abs <= last + tol
+
+        near = [p for p in all_points if abs(p["abs"] - s_abs) <= max(tol, window)]
+        best = min(near, key=lambda p: abs(p["abs"] - s_abs)) if near else None
+        matches.append(
+            _SlotMatch(
+                slot,
+                observable,
+                best,
+                len(near),
+                n_before,
+                n_after,
+                [p for p in near if abs(p["abs"] - s_abs) <= window],
+            )
+        )
+    return matches
+
+
+def _confirmed(match, tol=TOL):
+    return match.best is not None and abs(match.best["abs"] - match.slot["min"]) <= tol
+
+
+def _vehicle_series(day):
+    """История каждого борта: t, eta, along, to_stop_m, ngr, gos."""
+    series = OrderedDict()
+    for snap, t in zip(day["snaps"], day["times"]):
+        for v in snap.get("vehicles") or []:
+            if not isinstance(v, dict):
+                continue
+            kod = v.get("kodPe")
+            if kod is None:
+                continue
+            eta = _to_minutes(v.get("eta"))
+            if eta is not None:
+                eta = _align(eta, t)
+            series.setdefault(kod, []).append(
+                {
+                    "t": t,
+                    "eta": eta,
+                    "along": v.get("along"),
+                    "to_stop_m": v.get("to_stop_m"),
+                    "ngr": v.get("ngr"),
+                    "gos": v.get("gos"),
+                }
+            )
+    for points in series.values():
+        points.sort(key=lambda p: p["t"])
+    return series
+
+
+def _distance_m(p1, p2):
+    """Пройденный путь между точками наблюдения, метры (или None)."""
+    a1, a2 = p1.get("along"), p2.get("along")
+    if isinstance(a1, (int, float)) and isinstance(a2, (int, float)):
+        return float(a2) - float(a1)
+    s1, s2 = p1.get("to_stop_m"), p2.get("to_stop_m")
+    if isinstance(s1, (int, float)) and isinstance(s2, (int, float)):
+        return float(s1) - float(s2)
+    return None
+
+
+def _speed_kmh(p1, p2):
+    """Средняя скорость вдоль маршрута между двумя наблюдениями."""
+    span = p2["t"] - p1["t"]
+    if span < MIN_SPEED_SPAN_MIN:
+        return None
+    moved = _distance_m(p1, p2)
+    if moved is None:
+        return None
+    return max(moved, 0.0) / 1000.0 * 60.0 / span
+
+
+def _window_speed(points):
+    """Скорость по первой точке окна и первому валидному интервалу."""
+    if len(points) < 2:
+        return None
+    for i in range(1, len(points)):
+        speed = _speed_kmh(points[0], points[i])
+        if speed is not None:
+            return speed
+    return None
+
+
+def _eta_drift(points):
+    """Сдвиг eta вперёд (мин) между первым и последним прогнозом окна."""
+    etas = [p for p in points if p["eta"] is not None]
+    if len(etas) < 2:
+        return 0.0
+    return etas[-1]["eta"] - etas[0]["eta"]
+
+
+def _veh_field(points, field):
+    for p in points:
+        if p.get(field):
+            return p[field]
+    return None
+
+
+def _nearest_text(match):
+    if match.best is None:
+        return "нет прибытий/eta в окне"
+    delta = match.best["abs"] - match.slot["min"]
+    label = match.best.get("hhmm") or _hhmm(match.best["abs"])
+    return f"{label}, {delta:+.0f} мин"
+
+
+def _fmt_eta_range(points):
+    values = [p["eta"] for p in points if p["eta"] is not None]
+    if not values:
+        return "—"
+    if len(values) == 1:
+        return _hhmm(values[0])
+    return f"{_hhmm(min(values))}…{_hhmm(max(values))}"
+
+
+def _next_confirmed(matches, idx, nxt):
+    for m in matches[idx + 1:]:
+        if m.slot is nxt:
+            return _confirmed(m)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 1. Фантомный автобус
+# ---------------------------------------------------------------------------
+def ghost_suspects(snaps, min_confidence=0.45):
+    """Слоты, «закрытые» только фантомом, ползущим к следующему слоту.
+
+    Возвращает список dict:
+        {slot, slot_hhmm, ghost_vehicle, ghost_ngr, ghost_gos,
+         next_slot, next_slot_hhmm, speed_kmh, eta_drift_min,
+         confidence 0..1, evidence: [str, ...]}
+    """
+    out = []
+    for day in _day_groups(snaps):
+        matches = _match_slots(day)
+        if not matches:
+            continue
+        series = _vehicle_series(day)
+        last = day["times"][-1]
+        slots = [m.slot for m in matches]
+
+        for idx, match in enumerate(matches):
+            slot = match.slot
+            if not match.observable or _confirmed(match):
+                continue
+            if slot["min"] > last + TOL:  # слот ещё не наступил
+                continue
+            nxt = None
+            for cand in slots[idx + 1:]:
+                gap = _align(cand["min"], slot["min"]) - slot["min"]
+                if 0 < gap <= NEXT_SLOT_MAX_MIN:
+                    nxt = cand
+                    break
+            if nxt is None:
+                continue
+
+            s_abs = slot["min"]
+            n_abs = _align(nxt["min"], s_abs)
+            window_lo = s_abs - 25
+            window_hi = n_abs + TOL + ETA_LATE_MARGIN_MIN
+
+            best_candidate = None
+            for kod, points in series.items():
+                win = [p for p in points if window_lo <= p["t"] <= window_hi]
+                if not win:
+                    continue
+                eta_pts = [p for p in win if p["eta"] is not None]
+                near_next = [
+                    p
+                    for p in eta_pts
+                    if abs(p["eta"] - n_abs) <= TOL + ETA_LATE_MARGIN_MIN
+                    and p["eta"] > s_abs + TOL
+                ]
+                if not near_next:
+                    continue
+
+                speed = _window_speed(win)
+                drift = _eta_drift(eta_pts)
+                slow = speed is not None and speed < SLOW_SPEED_KMH
+                drifted = drift >= ETA_DRIFT_MIN
+                if not (slow or drifted):
+                    continue
+
+                # был ли борт «растянут»: раньше его eta стоял на этом слоте
+                was_at_slot = any(abs(p["eta"] - s_abs) <= TOL for p in eta_pts)
+                name = _veh_field(win, "gos") or kod
+                evidence = [
+                    f"слот {slot['hhmm']} не закрыт прибытием "
+                    f"(ближайшее: {_nearest_text(match)})",
+                    f"борт {kod} ({name}) даёт eta {_fmt_eta_range(near_next)} "
+                    f"у слота {nxt['hhmm']}",
+                ]
+                if slow:
+                    evidence.append(
+                        f"скорость вдоль маршрута {speed:.1f} км/ч "
+                        f"< {SLOW_SPEED_KMH:g} км/ч"
+                    )
+                if drifted:
+                    evidence.append(
+                        f"eta ползёт вперёд на {drift:.0f} мин за окно наблюдения"
+                    )
+                if was_at_slot:
+                    evidence.append("тот же борт ранее показывал eta на этом слоте")
+                if _next_confirmed(matches, idx, nxt):
+                    evidence.append(f"следующий слот {nxt['hhmm']} подтверждён")
+
+                confidence = 0.40
+                confidence += 0.10 * min(len(near_next), 2)
+                if slow:
+                    confidence += 0.25
+                if drifted:
+                    confidence += 0.18
+                if was_at_slot:
+                    confidence += 0.07
+                confidence = min(round(confidence, 2), 1.0)
+                if confidence < min_confidence:
+                    continue
+
+                cand = {
+                    "slot": slot["min"],
+                    "slot_hhmm": slot["hhmm"],
+                    "ghost_vehicle": kod,
+                    "ghost_ngr": _veh_field(win, "ngr"),
+                    "ghost_gos": _veh_field(win, "gos"),
+                    "next_slot": nxt["min"],
+                    "next_slot_hhmm": nxt["hhmm"],
+                    "speed_kmh": None if speed is None else round(speed, 1),
+                    "eta_drift_min": round(drift, 1),
+                    "confidence": confidence,
+                    "evidence": evidence,
+                }
+                if best_candidate is None or cand["confidence"] > best_candidate["confidence"]:
+                    best_candidate = cand
+
+            if best_candidate is not None:
+                out.append(best_candidate)
+    out.sort(key=lambda e: (e["slot"], -e["confidence"]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2. Пропуски по расписанию
+# ---------------------------------------------------------------------------
+def gap_events(snaps):
+    """Слоты, для которых за окно наблюдения не было ни одного прибытия."""
+    out = []
+    for day in _day_groups(snaps):
+        matches = _match_slots(day)
+        if not matches:
+            continue
+        first, last = day["times"][0], day["times"][-1]
+        for match in matches:
+            if not match.observable or _confirmed(match):
+                continue
+            out.append(
+                {
+                    "slot": match.slot["min"],
+                    "slot_hhmm": match.slot["hhmm"],
+                    "ngr": match.slot.get("ngr"),
+                    "date": day["key"],
+                    "observed_from": _hhmm(first),
+                    "observed_to": _hhmm(last),
+                    "n_snapshots": len(day["times"]),
+                    "nearest_min": (
+                        None
+                        if match.best is None
+                        else round(match.best["abs"] - match.slot["min"], 1)
+                    ),
+                    "nearest_hhmm": (
+                        None
+                        if match.best is None
+                        else (match.best.get("hhmm") or _hhmm(match.best["abs"]))
+                    ),
+                    "reason": "нет arrivals и eta в допуске ±%g мин" % TOL,
+                }
+            )
+    out.sort(key=lambda e: (e["slot"], e["date"]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3. Скачок прогноза
+# ---------------------------------------------------------------------------
+def eta_jumps(snaps, threshold=ETA_JUMP_MIN):
+    """Скачки eta одного борта между соседними срезами.
+
+    Скачком считаем рост абсолютного eta больше threshold минут и/или рост
+    «оставшегося времени» (eta − момент среза) больше threshold.
+    """
+    out = []
+    for day in _day_groups(snaps):
+        series = _vehicle_series(day)
+        for kod, points in series.items():
+            prev = None
+            for point in points:
+                if point["eta"] is None or point["t"] is None:
+                    prev = point
+                    continue
+                if prev is None or prev["eta"] is None:
+                    prev = point
+                    continue
+                dt_min = point["t"] - prev["t"]
+                if dt_min <= 0:
+                    prev = point
+                    continue
+                delta = point["eta"] - prev["eta"]
+                remaining = (point["eta"] - point["t"]) - (prev["eta"] - prev["t"])
+                if delta > threshold or remaining > threshold:
+                    out.append(
+                        {
+                            "kodPe": kod,
+                            "ngr": point.get("ngr"),
+                            "gos": point.get("gos"),
+                            "date": day["key"],
+                            "at_min": round(point["t"], 1),
+                            "at_hhmm": _hhmm(point["t"]),
+                            "from_hhmm": _hhmm(prev["eta"]),
+                            "to_hhmm": _hhmm(point["eta"]),
+                            "delta_min": round(delta, 1),
+                            "remaining_delta_min": round(remaining, 1),
+                            "span_min": round(dt_min, 1),
+                            "kind": "forward" if delta > threshold else "remaining",
+                        }
+                    )
+                prev = point
+    out.sort(key=lambda e: (e["at_min"], str(e["kodPe"])))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Расписание vs онлайн
+# ---------------------------------------------------------------------------
+def slot_vs_live(snaps):
+    """По каждому прошедшему наблюдаемому слоту: статика, прогноз, дельта.
+
+    status ∈ {ok, late, early, missing}.
+    """
+    out = []
+    for day in _day_groups(snaps):
+        matches = _match_slots(day)
+        if not matches:
+            continue
+        first, last = day["times"][0], day["times"][-1]
+        for match in matches:
+            s_abs = match.slot["min"]
+            if s_abs > last + TOL:  # слот ещё не прошёл
+                continue
+            if first > s_abs + TOL:  # наблюдение началось уже после слота
+                continue
+            if match.best is None:
+                out.append(
+                    {
+                        "slot": s_abs,
+                        "static_hhmm": match.slot["hhmm"],
+                        "date": day["key"],
+                        "source": None,
+                        "live_hhmm": None,
+                        "delta_min": None,
+                        "status": "missing",
+                        "n_observations": match.observations,
+                    }
+                )
+                continue
+            delta = match.best["abs"] - s_abs
+            if abs(delta) <= TOL:
+                status = "ok"
+            elif delta > 0:
+                status = "late"
+            else:
+                status = "early"
+            out.append(
+                {
+                    "slot": s_abs,
+                    "static_hhmm": match.slot["hhmm"],
+                    "date": day["key"],
+                    "source": match.best["source"],
+                    "live_hhmm": match.best.get("hhmm") or _hhmm(match.best["abs"]),
+                    "live_abs": round(match.best["abs"], 1),
+                    "delta_min": round(delta, 1),
+                    "status": status,
+                    "n_observations": match.observations,
+                }
+            )
+    out.sort(key=lambda e: (e["slot"], e["date"]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 5. Рейтинг достоверности источников
+# ---------------------------------------------------------------------------
+def _trust_score(confirmed, missed, avg_abs_delta):
+    """0..100: доля подтверждённых слотов + точность по времени."""
+    total = confirmed + missed
+    coverage = 1.0 if total == 0 else confirmed / total
+    if avg_abs_delta is None:
+        accuracy = 1.0
+    else:
+        accuracy = max(0.0, 1.0 - avg_abs_delta / (3.0 * TOL))
+    return round(100.0 * (0.55 * coverage + 0.45 * accuracy), 1)
+
+
+def _bucket(channel, confirmed, missed, deltas):
+    avg = round(sum(deltas) / len(deltas), 1) if deltas else None
+    mx = round(max(deltas), 1) if deltas else None
+    return {
+        "channel": channel,
+        "slots_observed": confirmed + missed,
+        "confirmed": confirmed,
+        "missed": missed,
+        "avg_delta_min": avg,
+        "max_delta_min": mx,
+        "score": _trust_score(confirmed, missed, avg),
+    }
+
+
+def source_trust(history_path):
+    """Считает достоверность каналов по всей истории срезов.
+
+    Каналы:
+      * arrivals_forecast — онлайн-прибытия остановки;
+      * per_vehicle_eta   — прогнозы отдельных бортов;
+      * static_schedule   — само расписание: доля слотов, реально
+        обслуженных любым живым каналом, и точность их времени.
+    """
+    path = pathlib.Path(history_path)
+    snaps = []
+    bad_lines = 0
+    if path.exists():
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    snaps.append(json.loads(line))
+                except json.JSONDecodeError:
+                    bad_lines += 1
+
+    arrivals = {"c": 0, "m": 0, "d": []}
+    vehicle_eta = {"c": 0, "m": 0, "d": []}
+    static = {"c": 0, "m": 0, "d": []}
+    dates, slots_total = set(), 0
+
+    for day in _day_groups(snaps):
+        matches = _match_slots(day)
+        dates.add(day["key"])
+        slots_total += sum(1 for m in matches if m.observable)
+        for match in matches:
+            if not match.observable:
+                continue
+            s_abs = match.slot["min"]
+            arr = [
+                p for p in match.points
+                if p["kind"] == "arrivals" and abs(p["abs"] - s_abs) <= TOL
+            ]
+            eta = [
+                p for p in match.points
+                if p["kind"] == "vehicle_eta" and abs(p["abs"] - s_abs) <= TOL
+            ]
+
+            for bucket, picks in ((arrivals, arr), (vehicle_eta, eta)):
+                if picks:
+                    bucket["c"] += 1
+                    bucket["d"].append(min(abs(p["abs"] - s_abs) for p in picks))
+                else:
+                    bucket["m"] += 1
+
+            if arr or eta:
+                static["c"] += 1
+                static["d"].append(
+                    min(abs(p["abs"] - s_abs) for p in arr + eta)
+                )
+            else:
+                static["m"] += 1
+
+    channels = [
+        _bucket("arrivals_forecast", arrivals["c"], arrivals["m"], arrivals["d"]),
+        _bucket("per_vehicle_eta", vehicle_eta["c"], vehicle_eta["m"], vehicle_eta["d"]),
+        _bucket("static_schedule", static["c"], static["m"], static["d"]),
+    ]
+    channels.sort(key=lambda c: c["score"], reverse=True)
+
+    return {
+        "history_path": str(path),
+        "n_snapshots": len(snaps),
+        "bad_lines": bad_lines,
+        "dates": sorted(dates),
+        "slots_observed": slots_total,
+        "channels": channels,
+        "ranking": [c["channel"] for c in channels],
+    }
+
+
+def load_snapshots(path):
+    """Читает JSONL-историю срезов, пропуская битые строки."""
+    return _read_jsonl(path)
+
+
+def _read_jsonl(path):
+    snaps = []
+    p = pathlib.Path(path)
+    if not p.exists():
+        return snaps
+    with open(p, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                snaps.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return snaps
+
+
+# ---------------------------------------------------------------------------
+# CLI-отчёт
+# ---------------------------------------------------------------------------
+def report(snaps, trust=None):
+    """Человекочитаемый отчёт по всем детекторам."""
+    lines = [f"Срезов: {len(snaps)}"]
+    if trust:
+        lines.append(
+            f"Дней: {len(trust['dates'])}  слотов в наблюдении: "
+            f"{trust['slots_observed']}  битых строк: {trust['bad_lines']}"
+        )
+
+    ghosts = ghost_suspects(snaps)
+    lines.append("")
+    lines.append(f"1. ФАНТОМНЫЕ АВТОБУСЫ: {len(ghosts)}")
+    for g in ghosts:
+        lines.append(
+            f"   слот {g['slot_hhmm']} -> фантом {g['ghost_vehicle']}"
+            f" (нгр {g['ghost_ngr']}, {g['ghost_gos']}), едет к {g['next_slot_hhmm']},"
+            f" скорость {g['speed_kmh']} км/ч, дрейф eta {g['eta_drift_min']} мин,"
+            f" уверенность {g['confidence']:.2f}"
+        )
+        for ev in g["evidence"]:
+            lines.append(f"      - {ev}")
+
+    gaps = gap_events(snaps)
+    lines.append("")
+    lines.append(f"2. ПРОПУСКИ ПО РАСПИСАНИЮ: {len(gaps)}")
+    for e in gaps:
+        lines.append(
+            f"   {e['slot_hhmm']} (нгр {e['ngr']}) - {e['reason']};"
+            f" наблюдение {e['observed_from']}-{e['observed_to']},"
+            f" срезов {e['n_snapshots']}"
+        )
+
+    jumps = eta_jumps(snaps)
+    lines.append("")
+    lines.append(f"3. СКАЧКИ ПРОГНОЗА: {len(jumps)}")
+    for e in jumps:
+        lines.append(
+            f"   борт {e['kodPe']} (нгр {e['ngr']}) в {e['at_hhmm']}:"
+            f" eta {e['from_hhmm']} -> {e['to_hhmm']} (+{e['delta_min']} мин,"
+            f" остаток +{e['remaining_delta_min']}, интервал {e['span_min']} мин)"
+        )
+
+    live = slot_vs_live(snaps)
+    lines.append("")
+    lines.append(f"4. РАСПИСАНИЕ vs ОНЛАЙН: {len(live)} слотов")
+    for e in live:
+        if e["status"] == "missing":
+            lines.append(f"   {e['static_hhmm']}: MISSING (нет данных)")
+        else:
+            lines.append(
+                f"   {e['static_hhmm']}: {e['status']:5s} {e['delta_min']:+.0f} мин"
+                f" (источник {e['source']}, {e['live_hhmm']})"
+            )
+
+    if trust:
+        lines.append("")
+        lines.append("5. ДОСТОВЕРНОСТЬ ИСТОЧНИКОВ (0..100)")
+        for c in trust["channels"]:
+            lines.append(
+                f"   {c['channel']:18s} score={c['score']:5.1f}"
+                f" подтверждено={c['confirmed']} пропущено={c['missed']}"
+                f" avg={c['avg_delta_min']} max={c['max_delta_min']}"
+            )
+    return "\n".join(lines)
+
+
+def main():
+    root = pathlib.Path(__file__).resolve().parent.parent
+    path = root / "data" / "snapshots.jsonl"
+    snaps = _read_jsonl(path)
+    trust = source_trust(path)
+    print(report(snaps, trust))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
