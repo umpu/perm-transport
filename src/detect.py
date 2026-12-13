@@ -379,10 +379,21 @@ def _fmt_eta_range(points):
     return f"{_hhmm(min(values))}…{_hhmm(max(values))}"
 
 
-def _next_confirmed(matches, idx, nxt):
+def _next_confirmed(day, idx, nxt, exclude_kod):
+    """Следующий слот подтверждён кем-то, кроме подозреваемого борта."""
+    matches = _match_slots(day)
     for m in matches[idx + 1:]:
-        if m.slot is nxt:
-            return _confirmed(m)
+        if m.slot is not nxt:
+            continue
+        others = [
+            p
+            for p in m.points
+            if p.get("kodPe") != exclude_kod
+        ]
+        if not others:
+            return False
+        best = min(others, key=lambda p: abs(p["abs"] - m.slot["min"]))
+        return abs(best["abs"] - m.slot["min"]) <= TOL
     return False
 
 
@@ -468,7 +479,7 @@ def ghost_suspects(snaps, min_confidence=0.45):
                     )
                 if was_at_slot:
                     evidence.append("тот же борт ранее показывал eta на этом слоте")
-                if _next_confirmed(matches, idx, nxt):
+                if _next_confirmed(day, idx, nxt, kod):
                     evidence.append(f"следующий слот {nxt['hhmm']} подтверждён")
 
                 confidence = 0.40
@@ -607,12 +618,12 @@ def slot_vs_live(snaps):
         matches = _match_slots(day)
         if not matches:
             continue
-        first, last = day["times"][0], day["times"][-1]
+        last = day["times"][-1]
         for match in matches:
             s_abs = match.slot["min"]
-            if s_abs > last + TOL:  # слот ещё не прошёл
+            if s_abs > last:  # слот ещё не прошёл
                 continue
-            if first > s_abs + TOL:  # наблюдение началось уже после слота
+            if not match.observable:  # наблюдение не покрыло этот слот
                 continue
             if match.best is None:
                 out.append(
@@ -656,9 +667,14 @@ def slot_vs_live(snaps):
 # 5. Рейтинг достоверности источников
 # ---------------------------------------------------------------------------
 def _trust_score(confirmed, missed, avg_abs_delta):
-    """0..100: доля подтверждённых слотов + точность по времени."""
+    """0..100: доля подтверждённых слотов + точность по времени.
+
+    None, если канал вообще нечего было проверять (нет наблюдаемых слотов).
+    """
     total = confirmed + missed
-    coverage = 1.0 if total == 0 else confirmed / total
+    if total == 0:
+        return None
+    coverage = confirmed / total
     if avg_abs_delta is None:
         accuracy = 1.0
     else:
@@ -745,7 +761,10 @@ def source_trust(history_path):
         _bucket("per_vehicle_eta", vehicle_eta["c"], vehicle_eta["m"], vehicle_eta["d"]),
         _bucket("static_schedule", static["c"], static["m"], static["d"]),
     ]
-    channels.sort(key=lambda c: c["score"], reverse=True)
+    channels.sort(
+        key=lambda c: (c["score"] is not None, c["score"] if c["score"] is not None else 0),
+        reverse=True,
+    )
 
     return {
         "history_path": str(path),
@@ -787,10 +806,18 @@ def report(snaps, trust=None):
     """Человекочитаемый отчёт по всем детекторам."""
     lines = [f"Срезов: {len(snaps)}"]
     if trust:
+        observed = trust["slots_observed"]
         lines.append(
-            f"Дней: {len(trust['dates'])}  слотов в наблюдении: "
-            f"{trust['slots_observed']}  битых строк: {trust['bad_lines']}"
+            f"Дней: {len(trust['dates'])}  битых строк: {trust['bad_lines']}"
         )
+        if observed == 0:
+            first = _first_last(snaps)
+            lines.append(
+                "Окно наблюдения слишком короткое: ни один слот расписания "
+                "не был покрыт срезами и до, и после своего времени."
+            )
+            if first:
+                lines.append(f"Наблюдение: {first[0]}–{first[1]}")
 
     ghosts = ghost_suspects(snaps)
     lines.append("")
@@ -840,13 +867,23 @@ def report(snaps, trust=None):
     if trust:
         lines.append("")
         lines.append("5. ДОСТОВЕРНОСТЬ ИСТОЧНИКОВ (0..100)")
+        if trust["slots_observed"] == 0:
+            lines.append("   мало данных: ни один слот не наблюдался целиком")
         for c in trust["channels"]:
+            score = "n/a  " if c["score"] is None else f"{c['score']:5.1f}"
             lines.append(
-                f"   {c['channel']:18s} score={c['score']:5.1f}"
+                f"   {c['channel']:18s} score={score}"
                 f" подтверждено={c['confirmed']} пропущено={c['missed']}"
                 f" avg={c['avg_delta_min']} max={c['max_delta_min']}"
             )
     return "\n".join(lines)
+
+
+def _first_last(snaps):
+    """Первое и последнее время среза в истории (HH:MM)."""
+    for day in _day_groups(snaps):
+        return _hhmm(day["times"][0]), _hhmm(day["times"][-1])
+    return None
 
 
 def main():
