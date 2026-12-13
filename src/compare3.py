@@ -36,13 +36,38 @@ def gortrans(stop=101100):
     return out
 
 
+YA_HOSTS = (
+    "https://yandex.ru",
+    "https://yandex.com",
+    "https://m.yandex.ru",
+)
+
+
 def yandex():
-    html = _fetch(f"https://yandex.ru/maps/org/{YA_OID}/",
-                  headers={"Accept-Language": "ru-RU,ru;q=0.9"})
-    m = re.search(r'<script type="application/json" class="state-view">([\s\S]*?)</script>', html)
-    if not m:
-        return {"error": "state-view не найден"}
-    d = json.loads(m.group(1))["stack"][0]["stops"]["data"]
+    """SSR-страница остановки. Из датацентра Яндекс часто отдаёт челлендж —
+    пробуем несколько хостов и повторов."""
+    import time
+
+    last = "state-view не найден"
+    for attempt in range(3):
+        for host in YA_HOSTS:
+            try:
+                html = _fetch(f"{host}/maps/org/{YA_OID}/",
+                              headers={"Accept-Language": "ru-RU,ru;q=0.9"})
+            except Exception as e:  # noqa: BLE001
+                last = str(e)[:120]
+                continue
+            m = re.search(r'<script type="application/json" class="state-view">([\s\S]*?)</script>', html)
+            if not m:
+                last = f"{host}: state-view не найден ({len(html)} байт)"
+                continue
+            return _yandex_parse(m.group(1))
+        time.sleep(2)
+    return {"error": last, "blocked": True}
+
+
+def _yandex_parse(state_json):
+    d = json.loads(state_json)["stack"][0]["stops"]["data"]
     for t in d.get("transports", []):
         if t.get("name") == "3":
             ev = t["threads"][0]["BriefSchedule"]["Events"]

@@ -244,56 +244,90 @@ class _SlotMatch:
         "observable",
         "best",
         "nearest",
+        "asof",
+        "owned",
         "observations",
         "n_before",
         "n_after",
         "points",
     )
 
-    def __init__(self, slot, observable, best, nearest, observations, n_before, n_after, points):
+    def __init__(
+        self, slot, observable, best, nearest, asof, owned, observations, n_before, n_after, points
+    ):
         self.slot = slot
         self.observable = observable
         self.best = best
         self.nearest = nearest
+        self.asof = asof
+        self.owned = owned
         self.observations = observations
         self.n_before = n_before
         self.n_after = n_after
         self.points = points
 
 
+def _owner_slot(abs_min, slot_mins, window=SEARCH_WINDOW_MIN):
+    """Слот, которому принадлежит прогноз: ближайший по времени.
+
+    Не даёт «уехавшему» прогнозу закрывать брошенный слот: прогноз на 18:53
+    принадлежит слоту 18:53, а не 18:35.
+    """
+    if not slot_mins:
+        return None
+    best = min(slot_mins, key=lambda s: abs(_align(s, abs_min) - abs_min))
+    return best if abs(_align(best, abs_min) - abs_min) <= window else None
+
+
 def _match_slots(day, tol=TOL, window=SEARCH_WINDOW_MIN):
-    """Для каждого слота дня — ближайшее прибытие и флаг наблюдаемости."""
+    """Для каждого слота дня — подтверждение «по состоянию на слот».
+
+    Каждый прогноз/прибытие сначала приписывается ближайшему слоту, и только
+    потом решается, закрыт ли слот. Поэтому прогноз, который стоял на 18:35,
+    а к 19:00 уехал на 19:10, закроет 19:10, но не 18:35.
+
+    best — самый свежий прогноз, приписанный слоту и сделанный в окне
+    [S - CONFIRM_LOOKBACK, S + TOL]; слот закрыт, если |дельта| ≤ TOL.
+    """
     slots = _slots_of(day["snaps"])
     times = day["times"]
     if not slots or not times:
         return []
     first, last = times[0], times[-1]
+    slot_mins = [s["min"] for s in slots]
     all_points = _arrival_points(day["snaps"], times) + _eta_points(day["snaps"], times)
 
     matches = []
     for slot in slots:
         s_abs = _align(slot["min"], (first + last) / 2)
-        n_before = sum(1 for t in times if t <= s_abs + tol)
-        n_after = sum(1 for t in times if t >= s_abs + tol)
+        # чтобы судить о слоте, нужен хотя бы один срез ДО его момента и один
+        # после — иначе мы просто не видели, что было на остановке
+        n_before = sum(1 for t in times if t <= s_abs)
+        n_after = sum(1 for t in times if t >= s_abs)
         observable = n_before > 0 and n_after > 0 and s_abs <= last + tol
 
         near = [p for p in all_points if abs(p["abs"] - s_abs) <= window]
         nearest = min(near, key=lambda p: abs(p["abs"] - s_abs)) if near else None
-        # прогнозы/прибытия, известные К МОМЕНТУ слота
-        live = [
+        # все прогнозы/прибытия, приписанные этому слоту (ownership)
+        owned = [
             p
             for p in all_points
-            if s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + tol
+            if _owner_slot(p["abs"], slot_mins, window) == slot["min"]
         ]
-        # среди них — ближайший к слоту по времени прибытия:
-        # так слот 18:00 сопоставится с рейсом 17:50 (early), а не с 18:40
-        best = min(live, key=lambda p: abs(p["abs"] - s_abs)) if live else None
+        # прогнозы/прибытия, известные К МОМЕНТУ слота и принадлежащие ему
+        at_slot = [p for p in owned if s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + tol]
+        # что система говорила про слот к его наступлению (даже если «уехало»)
+        asof = max(at_slot, key=lambda p: p["at"]) if at_slot else None
+        # ближайший к слоту по времени прибытия прогноз (может быть early/late)
+        best = min(at_slot, key=lambda p: abs(p["abs"] - s_abs)) if at_slot else None
         matches.append(
             _SlotMatch(
                 slot,
                 observable,
                 best,
                 nearest,
+                asof,
+                owned,
                 len(near),
                 n_before,
                 n_after,
@@ -308,8 +342,8 @@ def _confirmed(match, tol=TOL):
 
 
 def _confirmed_by_others(match, kod, tol=TOL):
-    """Слот закрыт прибытием/прогнозом, сделанным не этим бортом."""
-    for p in match.points:
+    """Слот закрыт живым прибытием/прогнозом, сделанным не этим бортом."""
+    for p in match.owned:
         if p["kind"] == "vehicle_eta" and p.get("kodPe") == kod:
             continue
         if not (match.slot["min"] - CONFIRM_LOOKBACK_MIN <= p["at"] <= match.slot["min"] + tol):
@@ -396,11 +430,46 @@ def _veh_field(points, field):
 
 
 def _nearest_text(match):
-    if match.best is None:
+    # что система говорила про слот к его наступлению (даже если прогноз уехал)
+    point = match.asof or match.best or match.nearest
+    if point is None:
         return "нет прибытий/eta в окне"
-    delta = match.best["abs"] - match.slot["min"]
-    label = match.best.get("hhmm") or _hhmm(match.best["abs"])
+    delta = point["abs"] - match.slot["min"]
+    label = point.get("hhmm") or _hhmm(point["abs"])
     return f"{label}, {delta:+.0f} мин"
+
+
+def _slot_diagnosis(match):
+    """Состояние слота: подтверждено / уехало / нет данных.
+
+    Возвращает (status, point, delta, slipped_to, promise):
+      status — ok/late/early/missing по прогнозу, сделанному К моменту слота
+               (match.asof). Прогноз, который «стоял» на слоте, а к его
+               наступлению уехал вперёд, слот НЕ закрывает.
+      point  — этот «живой» прогноз (может быть None).
+      delta  — его дельта к слоту, минуты.
+      slipped_to — куда уехал живой прогноз, если он вне допуска.
+      promise — (когда обещали, на сколько минут) последний прогноз слота,
+                даже если он устарел: так видно, что слот был обещан.
+    """
+    point = match.asof
+    promise = None
+    if match.owned:
+        last = max(match.owned, key=lambda p: p["at"])
+        promise = (last.get("hhmm") or _hhmm(last["abs"]), round(match.slot["min"] - last["at"], 1))
+    if point is None:
+        return "missing", None, None, None, promise
+    delta = point["abs"] - match.slot["min"]
+    if abs(delta) <= TOL:
+        status = "ok"
+    elif delta > 0:
+        status = "late"
+    else:
+        status = "early"
+    slipped_to = None
+    if delta > TOL:
+        slipped_to = point.get("hhmm") or _hhmm(point["abs"])
+    return status, point, delta, slipped_to, promise
 
 
 def _fmt_eta_range(points):
@@ -587,14 +656,21 @@ def gap_events(snaps):
         for match in matches:
             if not match.observable or _confirmed(match):
                 continue
-            slipped = [
-                p
-                for p in match.points
-                if match.slot["min"] - CONFIRM_LOOKBACK_MIN
-                <= p["at"]
-                <= match.slot["min"] + TOL
-                and p["abs"] > match.slot["min"] + TOL
-            ]
+            status, point, delta, slipped_to, promise = _slot_diagnosis(match)
+            near = point or match.nearest
+            if slipped_to:
+                reason = (
+                    "обещали к слоту, но прогноз уехал на %s (±%g мин)"
+                    % (slipped_to, TOL)
+                )
+            elif promise:
+                promised_hhmm, promised_min = promise
+                reason = (
+                    "последний прогноз был %s за %.0f мин до слота, к слоту пропал"
+                    % (promised_hhmm, promised_min)
+                )
+            else:
+                reason = "нет arrivals и eta в допуске ±%g мин" % TOL
             out.append(
                 {
                     "slot": match.slot["min"],
@@ -606,23 +682,16 @@ def gap_events(snaps):
                     "n_snapshots": len(day["times"]),
                     "nearest_min": (
                         None
-                        if match.nearest is None
-                        else round(match.nearest["abs"] - match.slot["min"], 1)
+                        if near is None
+                        else round(near["abs"] - match.slot["min"], 1)
                     ),
                     "nearest_hhmm": (
                         None
-                        if match.nearest is None
-                        else (match.nearest.get("hhmm") or _hhmm(match.nearest["abs"]))
+                        if near is None
+                        else (near.get("hhmm") or _hhmm(near["abs"]))
                     ),
-                    "slipped_from": (
-                        None
-                        if not slipped
-                        else (
-                            slipped[0].get("hhmm")
-                            or _hhmm(slipped[0]["abs"])
-                        )
-                    ),
-                    "reason": "нет arrivals и eta в допуске ±%g мин" % TOL,
+                    "slipped_from": slipped_to,
+                    "reason": reason,
                 }
             )
     out.sort(key=lambda e: (e["slot"], e["date"]))
@@ -684,7 +753,13 @@ def eta_jumps(snaps, threshold=ETA_JUMP_MIN):
 def slot_vs_live(snaps):
     """По каждому прошедшему наблюдаемому слоту: статика, прогноз, дельта.
 
-    status ∈ {ok, late, early, missing}.
+    status ∈ {ok, late, early, missing}:
+      * ok      — ожидаемое прибытие в пределах ±SLOT_TOLERANCE_MIN;
+      * late    — прогноз/прибытие позже слота более чем на допуск;
+      * early   — раньше слота более чем на допуск;
+      * missing — к моменту слота не было никакого живого прогноза.
+    Для missing дополнительно показываем, куда «уехал» последний прогноз
+    (nearest_hhmm/nearest_delta_min) — типичный признак фантома.
     """
     out = []
     for day in _day_groups(snaps):
@@ -698,7 +773,8 @@ def slot_vs_live(snaps):
                 continue
             if not match.observable:  # наблюдение не покрыло этот слот
                 continue
-            if match.best is None:
+            status, point, delta, slipped_to, promise = _slot_diagnosis(match)
+            if status == "missing":
                 out.append(
                     {
                         "slot": s_abs,
@@ -709,24 +785,18 @@ def slot_vs_live(snaps):
                         "delta_min": None,
                         "status": "missing",
                         "n_observations": match.observations,
+                        "nearest_hhmm": slipped_to,
                     }
                 )
                 continue
-            delta = match.best["abs"] - s_abs
-            if abs(delta) <= TOL:
-                status = "ok"
-            elif delta > 0:
-                status = "late"
-            else:
-                status = "early"
             out.append(
                 {
                     "slot": s_abs,
                     "static_hhmm": match.slot["hhmm"],
                     "date": day["key"],
-                    "source": match.best["source"],
-                    "live_hhmm": match.best.get("hhmm") or _hhmm(match.best["abs"]),
-                    "live_abs": round(match.best["abs"], 1),
+                    "source": point["source"],
+                    "live_hhmm": point.get("hhmm") or _hhmm(point["abs"]),
+                    "live_abs": round(point["abs"], 1),
                     "delta_min": round(delta, 1),
                     "status": status,
                     "n_observations": match.observations,
@@ -805,13 +875,16 @@ def source_trust(history_path):
             if not match.observable:
                 continue
             s_abs = match.slot["min"]
+            # ближайший к слоту ЖИВОЙ прогноз канала (сделанный к моменту слота)
             arr = [
-                p for p in match.points
+                p for p in match.owned
                 if p["kind"] == "arrivals" and abs(p["abs"] - s_abs) <= TOL
+                and s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + TOL
             ]
             eta = [
-                p for p in match.points
+                p for p in match.owned
                 if p["kind"] == "vehicle_eta" and abs(p["abs"] - s_abs) <= TOL
+                and s_abs - CONFIRM_LOOKBACK_MIN <= p["at"] <= s_abs + TOL
             ]
 
             for bucket, picks in ((arrivals, arr), (vehicle_eta, eta)):
@@ -823,9 +896,7 @@ def source_trust(history_path):
 
             if arr or eta:
                 static["c"] += 1
-                static["d"].append(
-                    min(abs(p["abs"] - s_abs) for p in arr + eta)
-                )
+                static["d"].append(min(abs(p["abs"] - s_abs) for p in arr + eta))
             else:
                 static["m"] += 1
 
