@@ -858,6 +858,85 @@ def eta_rollbacks(snaps, threshold=ETA_ROLLBACK_MIN):
 
 
 # ---------------------------------------------------------------------------
+# 3c. Выбросы списка ближайших прибытий (arrivals)
+# ---------------------------------------------------------------------------
+ARRIVAL_JUMP_MIN = float(getattr(config, "ARRIVAL_JUMP_MIN", 15))
+ARRIVAL_DROP_MIN = float(getattr(config, "ARRIVAL_DROP_MIN", 5))
+# разрыв между срезами, после которого сравнение бессмысленно
+ARRIVAL_MAX_GAP_MIN = float(getattr(config, "ARRIVAL_MAX_GAP_MIN", 20))
+
+
+def arrival_outliers(snaps, jump=ARRIVAL_JUMP_MIN, drop=ARRIVAL_DROP_MIN,
+                     max_gap=ARRIVAL_MAX_GAP_MIN):
+    """Выбросы ПЕРВОГО ближайшего прибытия — то, что человек видит на сайте.
+
+    Это отдельный канал от eta конкретного борта: на сайте Гортранса
+    показывается список «ближайшие прибытия», и именно он скачет.
+    Реальные примеры 14.12.2026:
+      21:35 22:05 → 21:40 21:56  (откат 9 мин, борт стоял на конечной)
+      21:25 21:29 → 21:30 22:04  (скачок 35 мин)
+      20:55 20:58 → 21:00 21:40  (скачок 42 мин)
+
+    kind:
+      jump  — прогноз резко уехал вперёд (автобус выпал / застрял)
+      drop  — прогноз резко вернулся назад (борт вышел с конечной)
+      stale — нет данных в arrivals (список пуст)
+    """
+    out = []
+    for day in _day_groups(snaps):
+        prev_val = prev_t = None
+        for snap, t in zip(day["snaps"], day["times"]):
+            arrivals = snap.get("arrivals") or []
+            if not arrivals:
+                continue
+            first = arrivals[0]
+            when = _to_minutes(first.get("arrivalTime")) or _to_minutes(first.get("arrivalMinutes"))
+            if when is None and isinstance(first.get("arrivalMinutes"), (int, float)):
+                when = t + float(first["arrivalMinutes"])
+            if when is None:
+                continue
+            when = _align(when, t)
+            if prev_val is not None:
+                gap = t - prev_t
+                if 0 < gap <= max_gap:
+                    delta = when - prev_val
+                    if abs(delta) >= jump or delta <= -drop:
+                        out.append(
+                            {
+                                "date": day["key"],
+                                "at_min": round(t, 1),
+                                "at_hhmm": _hhmm(t),
+                                "prev_hhmm": _hhmm(prev_val),
+                                "cur_hhmm": _hhmm(when),
+                                "delta_min": round(delta, 1),
+                                "gap_min": round(gap, 1),
+                                "kind": "jump" if delta > 0 else "drop",
+                            }
+                        )
+            prev_val, prev_t = when, t
+    out.sort(key=lambda e: e["at_min"])
+    return out
+
+
+def arrival_outliers_summary(events):
+    """Сводка: сколько скачков/откатов, худший случай, по часам."""
+    jumps = [e for e in events if e["kind"] == "jump"]
+    drops = [e for e in events if e["kind"] == "drop"]
+    worst = max(events, key=lambda e: abs(e["delta_min"])) if events else None
+    by_hour = {}
+    for e in events:
+        hh = e["at_hhmm"][:2]
+        by_hour[hh] = by_hour.get(hh, 0) + 1
+    return {
+        "total": len(events),
+        "jumps": len(jumps),
+        "drops": len(drops),
+        "worst": worst,
+        "by_hour": dict(sorted(by_hour.items())),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 4. Расписание vs онлайн
 # ---------------------------------------------------------------------------
 def slot_vs_live(snaps):

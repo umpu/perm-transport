@@ -343,3 +343,61 @@ class EtaRollbackTest(unittest.TestCase):
         rows = [(21 * 60 + i, "21:56") for i in range(6)]
         snaps = [_snap(m, [_vehicle(1, "01", 1500.0, eta)]) for m, eta in rows]
         self.assertEqual(detect.eta_rollbacks(snaps), [])
+
+
+class ArrivalOutlierTest(unittest.TestCase):
+    """Выбросы списка ближайших прибытий (то, что видит пассажир)."""
+
+    def _snap_with_arrival(self, minutes, hhmm):
+        return _snap(minutes, [], arrivals=[{"arrivalTime": hhmm + ":00", "arrivalMinutes": 0}])
+
+    def test_drop_when_bus_leaves_depot(self):
+        """21:35 22:05 → 21:40 21:56: откат на 9 минут."""
+        snaps = [
+            self._snap_with_arrival(21 * 60 + 30, "22:04"),
+            self._snap_with_arrival(21 * 60 + 35, "22:05"),
+            self._snap_with_arrival(21 * 60 + 40, "21:56"),
+        ]
+        events = detect.arrival_outliers(snaps)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["kind"], "drop")
+        self.assertEqual(e["prev_hhmm"], "22:05")
+        self.assertEqual(e["cur_hhmm"], "21:56")
+        self.assertAlmostEqual(e["delta_min"], -9, delta=1)
+
+    def test_jump_when_bus_disappears(self):
+        """21:25 21:29 → 21:30 22:04: скачок на 35 минут."""
+        snaps = [
+            self._snap_with_arrival(21 * 60 + 25, "21:29"),
+            self._snap_with_arrival(21 * 60 + 30, "22:04"),
+        ]
+        events = detect.arrival_outliers(snaps)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "jump")
+        self.assertGreaterEqual(events[0]["delta_min"], 30)
+
+    def test_normal_countdown_ignored(self):
+        snaps = [self._snap_with_arrival(21 * 60 + i, "21:56") for i in range(0, 6)]
+        self.assertEqual(detect.arrival_outliers(snaps), [])
+
+    def test_big_gap_ignored(self):
+        """Срезы через час — сравнивать нельзя, это не выброс."""
+        snaps = [
+            self._snap_with_arrival(21 * 60, "22:00"),
+            self._snap_with_arrival(22 * 60 + 30, "23:30"),
+        ]
+        self.assertEqual(detect.arrival_outliers(snaps), [])
+
+    def test_summary_counts(self):
+        snaps = [
+            self._snap_with_arrival(21 * 60 + 25, "21:29"),
+            self._snap_with_arrival(21 * 60 + 30, "22:04"),
+            self._snap_with_arrival(21 * 60 + 35, "22:05"),
+            self._snap_with_arrival(21 * 60 + 40, "21:56"),
+        ]
+        ev = detect.arrival_outliers(snaps)
+        s = detect.arrival_outliers_summary(ev)
+        self.assertEqual(s["jumps"], 1)
+        self.assertEqual(s["drops"], 1)
+        self.assertEqual(s["total"], 2)

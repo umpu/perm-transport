@@ -403,6 +403,11 @@ def get_gaps(day):
     return gaps, True
 
 
+def get_arrival_outliers(day):
+    r = _call("arrival_outliers", day)
+    return (r or []), r is not None
+
+
 def get_rollbacks(day):
     r = _call("eta_rollbacks", day)
     return (r or []), r is not None
@@ -486,6 +491,7 @@ def render(snaps, bad_lines, data_path, date_filter=None):
     gaps, gaps_external = get_gaps(day)
     jumps, jumps_external = get_jumps(day)
     rollbacks, rollbacks_external = get_rollbacks(day)
+    outliers, outliers_external = get_arrival_outliers(day)
     sources, src_external = get_sources(data_path, snaps)
     vehicles = vehicle_stats(day)
     cov = coverage(snaps)
@@ -610,6 +616,42 @@ def render(snaps, bad_lines, data_path, date_filter=None):
                 add("- … ещё %d" % (len(jumps) - TOP_ITEMS))
         else:
             add("Не обнаружено.")
+        add("")
+
+    if outliers_external:
+        add("## Выбросы ближайших прибытий")
+        add("")
+        add("Список «ближайшие прибытия» на сайте Гортранса — то, что видит")
+        add("пассажир. Здесь фиксируются резкие скачки вперёд (автобус выпал)")
+        add("и откаты назад (борт вышел с конечной, система переключилась")
+        add("с «позиция + ход» на расписание).")
+        add("")
+        if outliers:
+            summary = _call("arrival_outliers_summary", outliers) or {}
+            add(
+                "Итого: **%s** выбросов — %s вперёд, %s назад."
+                % (summary.get("total"), summary.get("jumps"), summary.get("drops"))
+            )
+            add("")
+            add("| Время | Было | Стало | Сдвиг | Тип |")
+            add("| --- | --- | --- | --- | --- |")
+            for item in outliers[:TOP_ITEMS]:
+                kind = "вперёд" if item.get("kind") == "jump" else "назад"
+                add(
+                    "| %s | %s | %s | %+d мин | %s |"
+                    % (
+                        item.get("at_hhmm"),
+                        item.get("prev_hhmm"),
+                        item.get("cur_hhmm"),
+                        round(item.get("delta_min", 0)),
+                        kind,
+                    )
+                )
+            if len(outliers) > TOP_ITEMS:
+                add("")
+                add("… ещё %d" % (len(outliers) - TOP_ITEMS))
+        else:
+            add("Выбросов не зафиксировано.")
         add("")
 
     if rollbacks_external:

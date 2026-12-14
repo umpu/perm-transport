@@ -39,3 +39,8 @@ CONFIRM_LOOKBACK_MIN = 20
 # детектор отката прогноза назад (кейс «стоял на конечной»)
 ETA_ROLLBACK_MIN = 4.0
 ETA_STUCK_MIN = 3
+
+# выбросы списка ближайших прибытий (канал arrivals)
+ARRIVAL_JUMP_MIN = 15.0
+ARRIVAL_DROP_MIN = 5.0
+ARRIVAL_MAX_GAP_MIN = 20.0
