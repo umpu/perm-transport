@@ -1,0 +1,13 @@
+name = "perm-transport-cron"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[triggers]
+# Только пятиминутный проход. Суточный «полный» не нужен: патруль снимает
+# независимые срезы, накапливать их пачкой смысла нет.
+# Внимание: на Free-плане у аккаунта всего 5 cron-триггеров.
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
