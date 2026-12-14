@@ -403,6 +403,11 @@ def get_gaps(day):
     return gaps, True
 
 
+def get_rollbacks(day):
+    r = _call("eta_rollbacks", day)
+    return (r or []), r is not None
+
+
 def get_jumps(day):
     jumps = _call("eta_jumps", day)
     return (jumps or []), jumps is not None
@@ -480,6 +485,7 @@ def render(snaps, bad_lines, data_path, date_filter=None):
     phantoms, ph_external = get_phantoms(day, builtin_phantoms_list)
     gaps, gaps_external = get_gaps(day)
     jumps, jumps_external = get_jumps(day)
+    rollbacks, rollbacks_external = get_rollbacks(day)
     sources, src_external = get_sources(data_path, snaps)
     vehicles = vehicle_stats(day)
     cov = coverage(snaps)
@@ -602,6 +608,36 @@ def render(snaps, bad_lines, data_path, date_filter=None):
                 )
             if len(jumps) > TOP_ITEMS:
                 add("- … ещё %d" % (len(jumps) - TOP_ITEMS))
+        else:
+            add("Не обнаружено.")
+        add("")
+
+    if rollbacks_external:
+        add("## Откаты прогноза назад (ETA rollback)")
+        add("")
+        add("Прогноз резко уехал назад — признак, что борт стоял на конечной")
+        add("и система переключилась с расчёта «позиция + ход» на расписание.")
+        add("В такие минуты прогнозу верить нельзя, смотрите расписание.")
+        add("")
+        if rollbacks:
+            add("| Время | Борт | № | Было | Стало | Откат | Залипло |")
+            add("| --- | --- | --- | --- | --- | --- | --- |")
+            for item in rollbacks[:TOP_ITEMS]:
+                add(
+                    "| %s | %s | %s | %s | %s | -%s мин | %s срезов |"
+                    % (
+                        item.get("at_hhmm"),
+                        item.get("gos") or "—",
+                        item.get("ngr") or "—",
+                        item.get("from_hhmm"),
+                        item.get("to_hhmm"),
+                        fmt_num(item.get("rollback_min"), 0),
+                        item.get("stuck_after"),
+                    )
+                )
+            if len(rollbacks) > TOP_ITEMS:
+                add("")
+                add("… ещё %d" % (len(rollbacks) - TOP_ITEMS))
         else:
             add("Не обнаружено.")
         add("")

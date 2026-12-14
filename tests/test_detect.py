@@ -307,3 +307,39 @@ class RobustnessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EtaRollbackTest(unittest.TestCase):
+    """Кейс 14.12.2026: прогноз 22:05 → 21:56 (минус 9 минут)."""
+
+    def _snaps(self):
+        rows = [
+            (21 * 60 + 38, "22:05"),
+            (21 * 60 + 39, "22:05"),
+            (21 * 60 + 40, "21:56"),
+            (21 * 60 + 41, "21:56"),
+            (21 * 60 + 42, "21:56"),
+            (21 * 60 + 43, "21:56"),
+            (21 * 60 + 44, "21:56"),
+        ]
+        return [
+            _snap(m, [_vehicle(7615, "10", 1500.0, eta)]) for m, eta in rows
+        ]
+
+    def test_detects_rollback(self):
+        events = detect.eta_rollbacks(self._snaps())
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e["from_hhmm"], "22:05")
+        self.assertEqual(e["to_hhmm"], "21:56")
+        self.assertGreaterEqual(e["rollback_min"], 8)
+
+    def test_marks_stuck_forecast(self):
+        e = detect.eta_rollbacks(self._snaps())[0]
+        self.assertGreaterEqual(e["stuck_after"], detect.ETA_STUCK_MIN)
+        self.assertTrue(e["stuck"])
+
+    def test_normal_countdown_not_reported(self):
+        rows = [(21 * 60 + i, "21:56") for i in range(6)]
+        snaps = [_snap(m, [_vehicle(1, "01", 1500.0, eta)]) for m, eta in rows]
+        self.assertEqual(detect.eta_rollbacks(snaps), [])

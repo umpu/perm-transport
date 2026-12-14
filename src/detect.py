@@ -792,6 +792,72 @@ def eta_jumps(snaps, threshold=ETA_JUMP_MIN):
 
 
 # ---------------------------------------------------------------------------
+# 3b. Откат прогноза назад (ETA jump back)
+# ---------------------------------------------------------------------------
+ETA_ROLLBACK_MIN = float(getattr(config, "ETA_ROLLBACK_MIN", 4))
+# после отката прогноз обычно «залипает» на расписании: это индикатор,
+# что борт ещё не вышел с конечной и прогноз считать нельзя
+ETA_STUCK_MIN = float(getattr(config, "ETA_STUCK_MIN", 3))
+
+
+def eta_rollbacks(snaps, threshold=ETA_ROLLBACK_MIN):
+    """Резкие откаты eta НАЗАД между соседними срезами.
+
+    Практический кейс (пойман 14.12.2026 21:39): Гортранс показывал 22:05,
+    затем за один цикл перескочил на 21:56 — минус 9 минут. Это означает,
+    что борт стоял на конечной: до выхода система считала «позиция + ход»,
+    после выхода переключилась на расписание. В такие моменты прогнозу
+    верить нельзя — надо смотреть расписание.
+
+    Возвращает список событий с полями:
+      from_hhmm / to_hhmm — было/стало
+      rollback_min        — на сколько откатилось (положительное число)
+      span_sec            — через сколько секунд после прошлого среза
+      stuck_after         — сколько следующих срезов прогноз не менялся
+      unreliable_from/to  — окно, в котором прогнозу верить нельзя
+    """
+    out = []
+    for day in _day_groups(snaps):
+        series = _vehicle_series(day)
+        for kod, points in series.items():
+            for i in range(1, len(points)):
+                prev, cur = points[i - 1], points[i]
+                if prev["eta"] is None or cur["eta"] is None:
+                    continue
+                if prev["t"] is None or cur["t"] is None:
+                    continue
+                rollback = prev["eta"] - cur["eta"]
+                if rollback < threshold:
+                    continue
+                # сколько срезов подряд прогноз держится на новом значении
+                stuck = 0
+                for nxt in points[i + 1 :]:
+                    if nxt["eta"] is None or abs(nxt["eta"] - cur["eta"]) < 0.01:
+                        stuck += 1
+                    else:
+                        break
+                out.append(
+                    {
+                        "kodPe": kod,
+                        "ngr": cur.get("ngr"),
+                        "gos": cur.get("gos"),
+                        "date": day["key"],
+                        "at_min": round(cur["t"], 1),
+                        "at_hhmm": _hhmm(cur["t"]),
+                        "from_hhmm": _hhmm(prev["eta"]),
+                        "to_hhmm": _hhmm(cur["eta"]),
+                        "rollback_min": round(rollback, 1),
+                        "span_sec": round((cur["t"] - prev["t"]) * 60, 1),
+                        "stuck_after": stuck,
+                        "stuck": stuck >= ETA_STUCK_MIN,
+                        "kind": "rollback",
+                    }
+                )
+    out.sort(key=lambda e: (e["at_min"], str(e["kodPe"])))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 4. Расписание vs онлайн
 # ---------------------------------------------------------------------------
 def slot_vs_live(snaps):
