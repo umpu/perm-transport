@@ -111,7 +111,10 @@ def two_gis(now, platform="2252482713485927", route="2252405404073993"):
                 continue
             _p = str(t).split(":")
             mins = (int(_p[0]) if _p[0].isdigit() else 0) * 60 + (int(_p[1]) if len(_p) > 1 and _p[1].isdigit() else 0)
-            if mins < now_min - 2 and mins > 180:
+            # ночные рейсы (00:xx..03:xx) — это уже следующие сутки
+            if mins < 180:
+                mins += 1440
+            if mins < now_min - 2:
                 continue
             seen[t] = {"time": t, "min": mins, "forecast": sch.get("forecast", False)}
     return sorted(seen.values(), key=lambda x: x["min"])
@@ -169,9 +172,17 @@ def snapshot():
             firsts[k] = v["next"][0]
     def to_min(t):
         t = str(t).strip()
+        # "9:34 PM" -> 21:34
+        pm = t.upper().endswith("PM")
+        am = t.upper().endswith("AM")
+        t = t.rstrip("APMapm ").strip()
         parts = t.split(":")
         hh = int(parts[0]) if parts and parts[0].isdigit() else 0
         mm = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        if pm and hh < 12:
+            hh += 12
+        if am and hh == 12:
+            hh = 0
         return hh * 60 + mm
     if len(firsts) >= 2:
         vals = {k: to_min(t) for k, t in firsts.items()}
